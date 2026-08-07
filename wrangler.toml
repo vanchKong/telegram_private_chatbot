@@ -2,10 +2,11 @@ name = "telegram-private-chatbot"
 main = "worker.js"
 compatibility_date = "2024-11-30"
 
-# 注意：KV 命名空间 ID 每个用户都不一样，
-# 所以不能写死在这里。用户需要在 Cloudflare 后台手动绑定。
+# KV 必须写在配置里，否则 wrangler deploy 会清掉线上绑定
+[[kv_namespaces]]
+binding = "TOPIC_MAP"
+id = "abe3960925a244b69481837dd56db52d"
 
 # 定时清理长期无人回复且无对话的话题（每 6 小时）
-# 即使未配置 cron，webhook 请求入口也会节流触发同样的清理逻辑
 [triggers]
 crons = ["0 */6 * * *"]
