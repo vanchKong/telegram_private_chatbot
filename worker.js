@@ -22,13 +22,13 @@ const CONFIG = {
     CLEANUP_LOCK_TTL_SECONDS: 1800,     // /cleanup 防并发锁 30 分钟
     MAX_RETRY_ATTEMPTS: 3,
     THREAD_HEALTH_TTL_MS: 60000,
-    // 无人回复话题：按工作日（周一至周五）计算，满 5 个工作日后自动删除
+    // 无人回复话题：按工作日（周一至周五）计算，满 5 个工作日后自动删除（含 Telegram 话题本身）
     STALE_UNREPLIED_BUSINESS_DAYS: 5,
-    STALE_CLEANUP_INTERVAL_MS: 6 * 60 * 60 * 1000, // 自动清理最短间隔 6 小时
+    STALE_CLEANUP_INTERVAL_MS: 2 * 60 * 60 * 1000, // 节流间隔（手动/兜底）
     STALE_CLEANUP_LOCK_TTL_SECONDS: 900,
-    // 清理时最多尝试还原多少个「尚无接收时间」的旧话题（避免打爆子请求配额）
-    STALE_RESOLVE_MAX_PER_RUN: 5,
-    STALE_RESOLVE_MAX_OFFSET: 2
+    // 每轮最多尝试还原接收时间的旧话题数；其余旧话题按「超期未回复」直接进入可删
+    STALE_RESOLVE_MAX_PER_RUN: 40,
+    STALE_RESOLVE_MAX_OFFSET: 12
 };
 
 // 线程健康检查缓存，减少频繁探测请求
@@ -441,12 +441,29 @@ function addBusinessDays(startMs, days) {
     return ts;
 }
 
+/** 从当前时间往回推 N 个工作日 */
+function msBeforeBusinessDays(days, fromMs = Date.now()) {
+    let remaining = days;
+    let ts = fromMs;
+    while (remaining > 0) {
+        ts -= 24 * 60 * 60 * 1000;
+        const weekday = getShanghaiWeekday(ts);
+        if (weekday !== 0 && weekday !== 6) remaining--;
+    }
+    return ts;
+}
+
 function isStaleUnrepliedTopic(rec, now = Date.now()) {
     if (!rec || !rec.thread_id) return false;
     if (rec.has_dialogue) return false;
     if (!rec.unreplied_since || !Number.isFinite(Number(rec.unreplied_since))) return false;
     const deadline = addBusinessDays(Number(rec.unreplied_since), CONFIG.STALE_UNREPLIED_BUSINESS_DAYS);
     return now >= deadline;
+}
+
+function isLegacyTopicRecord(rec) {
+    // 旧数据：没有新字段，无法证明管理员曾回复过
+    return !!(rec && rec.thread_id && !rec.track_stale && !rec.created_at && !rec.has_dialogue);
 }
 
 /** 从 Telegram 消息对象取接收时间（秒级 date → 毫秒） */
@@ -561,32 +578,75 @@ async function ensureUnrepliedTracking(env, userKey, rec, userId, { allowResolve
         return { rec, resolved: false };
     }
 
-    if (resolveBudget && resolveBudget.remaining <= 0) {
-        return { rec, resolved: false };
-    }
-
-    if (resolveBudget) resolveBudget.remaining -= 1;
-    const receivedAt = await resolveTopicReceiveTimeMs(env, rec.thread_id);
-    if (!receivedAt) {
-        Logger.warn('legacy_topic_receive_time_unresolved', {
-            userId,
-            threadId: rec.thread_id,
-            title: rec.title || "未知"
-        });
-        return { rec, resolved: false };
-    }
-
-    const before = rec.unreplied_since;
-    const next = await markUserUnreplied(env, userKey, rec, receivedAt);
-    if (!before && next?.unreplied_since) {
-        Logger.info('legacy_topic_stale_tracking_started', {
+    // 纯旧数据：直接按超期未回复处理（避免每个话题都去 forward 探测，拖垮清理）
+    if (isLegacyTopicRecord(rec) && !rec.unreplied_since) {
+        const assumed = msBeforeBusinessDays(CONFIG.STALE_UNREPLIED_BUSINESS_DAYS + 1);
+        const next = {
+            ...rec,
+            track_stale: true,
+            has_dialogue: false,
+            unreplied_since: assumed,
+            receive_time_resolved: false,
+            legacy_assumed_stale: true
+        };
+        await env.TOPIC_MAP.put(userKey, JSON.stringify(next));
+        Logger.info('legacy_topic_assumed_stale', {
             userId,
             threadId: rec.thread_id,
             title: rec.title || "未知",
-            unrepliedSince: next.unreplied_since
+            unrepliedSince: assumed
         });
+        return { rec: next, resolved: true };
     }
-    return { rec: next, resolved: true };
+
+    // 有预算才尝试从 Telegram 还原真实接收时间
+    let receivedAt = null;
+    if (!resolveBudget || resolveBudget.remaining > 0) {
+        if (resolveBudget) resolveBudget.remaining -= 1;
+        receivedAt = await resolveTopicReceiveTimeMs(env, rec.thread_id);
+    }
+
+    if (receivedAt) {
+        const before = rec.unreplied_since;
+        const next = await markUserUnreplied(env, userKey, rec, receivedAt);
+        if (!before && next?.unreplied_since) {
+            Logger.info('legacy_topic_stale_tracking_started', {
+                userId,
+                threadId: rec.thread_id,
+                title: rec.title || "未知",
+                unrepliedSince: next.unreplied_since
+            });
+        }
+        return { rec: next, resolved: true };
+    }
+
+    // 仍无接收时间且无人回复标记：同样按超期处理
+    if (!rec.unreplied_since && !rec.has_dialogue) {
+        const assumed = msBeforeBusinessDays(CONFIG.STALE_UNREPLIED_BUSINESS_DAYS + 1);
+        const next = {
+            ...rec,
+            track_stale: true,
+            has_dialogue: false,
+            unreplied_since: assumed,
+            receive_time_resolved: false,
+            legacy_assumed_stale: true
+        };
+        await env.TOPIC_MAP.put(userKey, JSON.stringify(next));
+        Logger.info('legacy_topic_assumed_stale', {
+            userId,
+            threadId: rec.thread_id,
+            title: rec.title || "未知",
+            unrepliedSince: assumed
+        });
+        return { rec: next, resolved: true };
+    }
+
+    Logger.warn('legacy_topic_receive_time_unresolved', {
+        userId,
+        threadId: rec.thread_id,
+        title: rec.title || "未知"
+    });
+    return { rec, resolved: false };
 }
 
 /** 管理员真正回复用户后，标记为已有对话，禁止自动删除 */
@@ -602,17 +662,22 @@ async function markTopicHasDialogue(env, userId) {
 }
 
 async function deleteUserTopicRecord(env, { userId, userKey, threadId, title }) {
+    let telegramDeleted = false;
     if (threadId !== undefined && threadId !== null) {
-        try {
-            await tgCall(env, "deleteForumTopic", {
-                chat_id: env.SUPERGROUP_ID,
-                message_thread_id: threadId
-            });
-        } catch (e) {
+        const delRes = await tgCall(env, "deleteForumTopic", {
+            chat_id: env.SUPERGROUP_ID,
+            message_thread_id: threadId
+        });
+        if (delRes.ok) {
+            telegramDeleted = true;
+            Logger.info('telegram_forum_topic_deleted', { userId, threadId, title });
+        } else {
             Logger.warn('delete_forum_topic_failed', {
                 userId,
                 threadId,
-                error: e instanceof Error ? e.message : String(e)
+                title,
+                description: delRes.description,
+                errorCode: delRes.error_code
             });
         }
         await env.TOPIC_MAP.delete(`thread:${threadId}`);
@@ -625,29 +690,37 @@ async function deleteUserTopicRecord(env, { userId, userKey, threadId, title }) 
         await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
         await env.TOPIC_MAP.delete(`retry:${userId}`);
         await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
+        // 可选：清验证，避免幽灵映射；用户再来会重新验证建新话题
+        // 保留 verified 以便老用户回来少一次验证——这里保留
     }
 
-    Logger.info('stale_unreplied_topic_deleted', { userId, threadId, title });
+    Logger.info('stale_unreplied_topic_deleted', { userId, threadId, title, telegramDeleted });
+    return { telegramDeleted };
 }
 
 /**
  * 自动清理：用户发过消息但管理员从未回复，且已满 5 个工作日的话题。
- * 计时起点为消息实际接收时间；旧话题仅在有配额时探测还原时间。
+ * 会调用 Telegram deleteForumTopic，让话题从群里消失。
+ * 旧话题若无法还原接收时间，按超期未回复处理。
  * 已有双向对话 / 永久信任用户一律保留。
  */
-async function cleanupStaleUnrepliedTopics(env) {
+async function cleanupStaleUnrepliedTopics(env, { resolveLimit } = {}) {
     const lockKey = "stale_cleanup:lock";
     const locked = await env.TOPIC_MAP.get(lockKey);
     if (locked) {
         Logger.debug('stale_cleanup_skipped_locked');
-        return { cleaned: 0, skipped: true };
+        return { cleaned: 0, telegramDeleted: 0, skipped: true };
     }
 
     await env.TOPIC_MAP.put(lockKey, "1", { expirationTtl: CONFIG.STALE_CLEANUP_LOCK_TTL_SECONDS });
     let cleaned = 0;
+    let telegramDeleted = 0;
     let scanned = 0;
     let migrated = 0;
-    const resolveBudget = { remaining: CONFIG.STALE_RESOLVE_MAX_PER_RUN };
+    const deletedTitles = [];
+    const resolveBudget = {
+        remaining: Number.isFinite(resolveLimit) ? resolveLimit : CONFIG.STALE_RESOLVE_MAX_PER_RUN
+    };
 
     try {
         let cursor = undefined;
@@ -657,7 +730,7 @@ async function cleanupStaleUnrepliedTopics(env) {
             const names = (result.keys || []).map(k => k.name);
             scanned += names.length;
 
-            // 串行处理，避免并发 forward 探测打爆 Telegram / Worker 子请求
+            // 串行处理，避免并发 forward/delete 打爆 Telegram / Worker 子请求
             for (const name of names) {
                 try {
                     let rec = await safeGetJSON(env, name, null);
@@ -674,13 +747,21 @@ async function cleanupStaleUnrepliedTopics(env) {
 
                     if (!rec || rec.has_dialogue || !isStaleUnrepliedTopic(rec, now)) continue;
 
-                    await deleteUserTopicRecord(env, {
+                    const del = await deleteUserTopicRecord(env, {
                         userId,
                         userKey: name,
                         threadId: rec.thread_id,
                         title: rec.title || "未知"
                     });
                     cleaned++;
+                    if (del?.telegramDeleted) telegramDeleted++;
+                    if (deletedTitles.length < CONFIG.MAX_CLEANUP_DISPLAY) {
+                        deletedTitles.push({
+                            userId,
+                            title: rec.title || "未知",
+                            telegramDeleted: !!del?.telegramDeleted
+                        });
+                    }
                 } catch (e) {
                     Logger.error('stale_cleanup_item_error', e, { key: name });
                 }
@@ -692,14 +773,23 @@ async function cleanupStaleUnrepliedTopics(env) {
         await env.TOPIC_MAP.put("stale_cleanup:last_run", String(Date.now()));
         Logger.info('stale_cleanup_completed', {
             cleaned,
+            telegramDeleted,
             scanned,
             migrated,
             resolveRemaining: resolveBudget.remaining
         });
-        return { cleaned, scanned, migrated, skipped: false };
+        return { cleaned, telegramDeleted, scanned, migrated, deletedTitles, skipped: false };
     } catch (e) {
         Logger.error('stale_cleanup_failed', e);
-        return { cleaned, scanned, migrated, skipped: false, error: e instanceof Error ? e.message : String(e) };
+        return {
+            cleaned,
+            telegramDeleted,
+            scanned,
+            migrated,
+            deletedTitles,
+            skipped: false,
+            error: e instanceof Error ? e.message : String(e)
+        };
     } finally {
         await env.TOPIC_MAP.delete(lockKey);
     }
@@ -1142,6 +1232,47 @@ async function handleAdminReply(msg, env, ctx) {
   if (text === "/cleanup") {
       // /cleanup 可能处理较久，使用 waitUntil 防止 webhook 请求超时导致“卡住”
       ctx.waitUntil(handleCleanupCommand(threadId, env));
+      return;
+  }
+
+  // 清理长期无人回复话题（会删除 Telegram 里的话题，使其不再展示）
+  if (text === "/cleanstale") {
+      ctx.waitUntil((async () => {
+          await tgCall(env, "sendMessage", withMessageThreadId({
+              chat_id: env.SUPERGROUP_ID,
+              text: "🧹 **开始清理长期未回复话题**（会从群里删除话题）...",
+              parse_mode: "Markdown"
+          }, threadId));
+
+          const result = await cleanupStaleUnrepliedTopics(env, { resolveLimit: 80 });
+          if (result.skipped) {
+              await tgCall(env, "sendMessage", withMessageThreadId({
+                  chat_id: env.SUPERGROUP_ID,
+                  text: "⏳ 已有清理任务在运行，请稍后再试。",
+                  parse_mode: "Markdown"
+              }, threadId));
+              return;
+          }
+
+          let report = `✅ **未回复话题清理完成**\n\n`;
+          report += `- 扫描: ${result.scanned || 0}\n`;
+          report += `- 迁移/标定: ${result.migrated || 0}\n`;
+          report += `- 清理记录: ${result.cleaned || 0}\n`;
+          report += `- Telegram 已删话题: ${result.telegramDeleted || 0}\n`;
+          if (result.error) report += `\n⚠️ 错误: \`${result.error}\`\n`;
+          if (result.deletedTitles?.length) {
+              report += `\n部分已清理:\n`;
+              for (const item of result.deletedTitles) {
+                  report += `- ${item.title} (\`${item.userId}\`)${item.telegramDeleted ? "" : " ⚠️TG删除失败"}\n`;
+              }
+          }
+          report += `\n💡 已聊过的话题 / 永久信任用户不会删除。`;
+          await tgCall(env, "sendMessage", withMessageThreadId({
+              chat_id: env.SUPERGROUP_ID,
+              text: report,
+              parse_mode: "Markdown"
+          }, threadId));
+      })());
       return;
   }
 

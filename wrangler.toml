@@ -7,6 +7,6 @@ compatibility_date = "2024-11-30"
 binding = "TOPIC_MAP"
 id = "abe3960925a244b69481837dd56db52d"
 
-# 定时清理长期无人回复且无对话的话题（每 6 小时）
+# 定时清理长期无人回复话题（每 2 小时）；也可在群里发 /cleanstale 立即执行
 [triggers]
-crons = ["0 */6 * * *"]
+crons = ["0 */2 * * *"]
