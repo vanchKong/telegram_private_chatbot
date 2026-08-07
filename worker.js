@@ -25,7 +25,10 @@ const CONFIG = {
     // 无人回复话题：按工作日（周一至周五）计算，满 5 个工作日后自动删除
     STALE_UNREPLIED_BUSINESS_DAYS: 5,
     STALE_CLEANUP_INTERVAL_MS: 6 * 60 * 60 * 1000, // 自动清理最短间隔 6 小时
-    STALE_CLEANUP_LOCK_TTL_SECONDS: 900
+    STALE_CLEANUP_LOCK_TTL_SECONDS: 900,
+    // 清理时最多尝试还原多少个「尚无接收时间」的旧话题（避免打爆子请求配额）
+    STALE_RESOLVE_MAX_PER_RUN: 5,
+    STALE_RESOLVE_MAX_OFFSET: 2
 };
 
 // 线程健康检查缓存，减少频繁探测请求
@@ -453,15 +456,14 @@ function getMessageReceiveTimeMs(msg) {
 
 /**
  * 从话题内早期消息还原「用户消息接收时间」。
- * 话题内多为从私聊 forward 过来的消息，可读取 forward_origin.date / forward_date。
+ * 仅用于定时清理的少量校准；禁止在 webhook 热路径大量调用。
  */
 async function resolveTopicReceiveTimeMs(env, threadId) {
     const base = Number(threadId);
     if (!Number.isFinite(base)) return null;
 
-    let earliest = null;
-    // 话题根消息 + 随后几条，通常能覆盖首条用户消息
-    for (let offset = 0; offset <= 8; offset++) {
+    const maxOffset = CONFIG.STALE_RESOLVE_MAX_OFFSET;
+    for (let offset = 0; offset <= maxOffset; offset++) {
         const messageId = base + offset;
         const res = await tgCall(env, "forwardMessage", {
             chat_id: env.SUPERGROUP_ID,
@@ -470,7 +472,14 @@ async function resolveTopicReceiveTimeMs(env, threadId) {
             message_thread_id: threadId
         });
 
-        if (!res.ok || !res.result?.message_id) continue;
+        if (!res.ok || !res.result?.message_id) {
+            Logger.debug('resolve_receive_time_forward_skipped', {
+                threadId,
+                messageId,
+                description: res.description
+            });
+            continue;
+        }
 
         try {
             await tgCall(env, "deleteMessage", {
@@ -483,29 +492,20 @@ async function resolveTopicReceiveTimeMs(env, threadId) {
 
         const originSec = Number(res.result.forward_origin?.date ?? res.result.forward_date);
         if (!Number.isFinite(originSec) || originSec <= 0) continue;
-
-        const ms = originSec * 1000;
-        if (earliest === null || ms < earliest) earliest = ms;
-        // 已拿到首条可判定时间的用户消息即可
-        if (offset > 0) break;
+        return originSec * 1000;
     }
 
-    return earliest;
+    return null;
 }
 
 /**
  * 用户发来消息且尚无管理员回复时，按「消息接收时间」记录等待起点。
- * 若已有更早的 unreplied_since，则保留更早者（以首条未回复消息为准）。
+ * 热路径只使用传入的 receivedAtMs，绝不在此探测话题历史。
  */
 async function markUserUnreplied(env, userKey, rec, receivedAtMs = null) {
     if (!rec || rec.has_dialogue) return rec;
 
-    let ts = Number(receivedAtMs);
-    let resolvedFromTopic = false;
-    if (!Number.isFinite(ts) || ts <= 0) {
-        ts = await resolveTopicReceiveTimeMs(env, rec.thread_id);
-        resolvedFromTopic = Number.isFinite(ts) && ts > 0;
-    }
+    const ts = Number(receivedAtMs);
     if (!Number.isFinite(ts) || ts <= 0) return rec;
 
     const existing = Number(rec.unreplied_since);
@@ -520,27 +520,20 @@ async function markUserUnreplied(env, userKey, rec, receivedAtMs = null) {
         unreplied_since: (Number.isFinite(existing) && existing > 0 && existing < ts) ? existing : ts,
         receive_time_resolved: true
     };
-    // 若已有更早值且已解析过，无需写回
     if (rec.unreplied_since === next.unreplied_since && rec.receive_time_resolved && rec.track_stale) {
         return rec;
     }
 
     await env.TOPIC_MAP.put(userKey, JSON.stringify(next));
-    if (resolvedFromTopic) {
-        Logger.debug('unreplied_since_resolved_from_topic', {
-            threadId: rec.thread_id,
-            unrepliedSince: next.unreplied_since
-        });
-    }
     return next;
 }
 
 /**
  * 确保话题已按「消息接收时间」开始未回复计时。
- * 旧话题会尝试从话题内消息还原接收时间；永久信任用户直接保护。
+ * allowResolve=true 时才会用 Telegram 探测还原旧话题时间（仅限定时清理）。
  */
-async function ensureUnrepliedTracking(env, userKey, rec, userId) {
-    if (!rec || !rec.thread_id || rec.has_dialogue) return rec;
+async function ensureUnrepliedTracking(env, userKey, rec, userId, { allowResolve = false, resolveBudget } = {}) {
+    if (!rec || !rec.thread_id || rec.has_dialogue) return { rec, resolved: false };
 
     if (userId !== undefined && userId !== null) {
         const verifyStatus = await env.TOPIC_MAP.get(`verified:${userId}`);
@@ -554,13 +547,23 @@ async function ensureUnrepliedTracking(env, userKey, rec, userId) {
             };
             await env.TOPIC_MAP.put(userKey, JSON.stringify(protectedRec));
             Logger.info('legacy_topic_protected_trusted', { userId, threadId: rec.thread_id });
-            return protectedRec;
+            return { rec: protectedRec, resolved: false };
         }
     }
 
-    // 已按真实接收时间校准过，直接用于是否到期判断
-    if (rec.unreplied_since && rec.receive_time_resolved) return rec;
+    if (rec.unreplied_since && rec.receive_time_resolved) {
+        return { rec, resolved: false };
+    }
 
+    if (!allowResolve) {
+        return { rec, resolved: false };
+    }
+
+    if (resolveBudget && resolveBudget.remaining <= 0) {
+        return { rec, resolved: false };
+    }
+
+    if (resolveBudget) resolveBudget.remaining -= 1;
     const receivedAt = await resolveTopicReceiveTimeMs(env, rec.thread_id);
     if (!receivedAt) {
         Logger.warn('legacy_topic_receive_time_unresolved', {
@@ -568,7 +571,7 @@ async function ensureUnrepliedTracking(env, userKey, rec, userId) {
             threadId: rec.thread_id,
             title: rec.title || "未知"
         });
-        return rec;
+        return { rec, resolved: false };
     }
 
     const before = rec.unreplied_since;
@@ -581,7 +584,7 @@ async function ensureUnrepliedTracking(env, userKey, rec, userId) {
             unrepliedSince: next.unreplied_since
         });
     }
-    return next;
+    return { rec: next, resolved: true };
 }
 
 /** 管理员真正回复用户后，标记为已有对话，禁止自动删除 */
@@ -627,7 +630,7 @@ async function deleteUserTopicRecord(env, { userId, userKey, threadId, title }) 
 
 /**
  * 自动清理：用户发过消息但管理员从未回复，且已满 5 个工作日的话题。
- * 计时起点为消息实际接收时间（旧话题会尝试从话题内消息还原）。
+ * 计时起点为消息实际接收时间；旧话题仅在有配额时探测还原时间。
  * 已有双向对话 / 永久信任用户一律保留。
  */
 async function cleanupStaleUnrepliedTopics(env) {
@@ -642,6 +645,7 @@ async function cleanupStaleUnrepliedTopics(env) {
     let cleaned = 0;
     let scanned = 0;
     let migrated = 0;
+    const resolveBudget = { remaining: CONFIG.STALE_RESOLVE_MAX_PER_RUN };
 
     try {
         let cursor = undefined;
@@ -651,20 +655,22 @@ async function cleanupStaleUnrepliedTopics(env) {
             const names = (result.keys || []).map(k => k.name);
             scanned += names.length;
 
-            for (let i = 0; i < names.length; i += CONFIG.CLEANUP_BATCH_SIZE) {
-                const batch = names.slice(i, i + CONFIG.CLEANUP_BATCH_SIZE);
-                const results = await Promise.allSettled(batch.map(async (name) => {
+            // 串行处理，避免并发 forward 探测打爆 Telegram / Worker 子请求
+            for (const name of names) {
+                try {
                     let rec = await safeGetJSON(env, name, null);
-                    if (!rec || !rec.thread_id) return { migrated: false, cleaned: false };
+                    if (!rec || !rec.thread_id) continue;
 
                     const userId = name.slice(5);
                     const beforeSince = rec.unreplied_since;
-                    rec = await ensureUnrepliedTracking(env, name, rec, userId);
-                    const didMigrate = !beforeSince && !!rec?.unreplied_since;
+                    const ensured = await ensureUnrepliedTracking(env, name, rec, userId, {
+                        allowResolve: true,
+                        resolveBudget
+                    });
+                    rec = ensured.rec;
+                    if (ensured.resolved || (!beforeSince && rec?.unreplied_since)) migrated++;
 
-                    if (!rec || rec.has_dialogue || !isStaleUnrepliedTopic(rec, now)) {
-                        return { migrated: didMigrate, cleaned: false };
-                    }
+                    if (!rec || rec.has_dialogue || !isStaleUnrepliedTopic(rec, now)) continue;
 
                     await deleteUserTopicRecord(env, {
                         userId,
@@ -672,17 +678,9 @@ async function cleanupStaleUnrepliedTopics(env) {
                         threadId: rec.thread_id,
                         title: rec.title || "未知"
                     });
-                    return { migrated: didMigrate, cleaned: true, userId, threadId: rec.thread_id };
-                }));
-
-                for (const result of results) {
-                    if (result.status === "fulfilled" && result.value) {
-                        if (result.value.migrated) migrated++;
-                        if (result.value.cleaned) cleaned++;
-                    }
-                    if (result.status === "rejected") {
-                        Logger.error('stale_cleanup_batch_error', result.reason);
-                    }
+                    cleaned++;
+                } catch (e) {
+                    Logger.error('stale_cleanup_item_error', e, { key: name });
                 }
             }
 
@@ -690,24 +688,18 @@ async function cleanupStaleUnrepliedTopics(env) {
         } while (cursor);
 
         await env.TOPIC_MAP.put("stale_cleanup:last_run", String(Date.now()));
-        Logger.info('stale_cleanup_completed', { cleaned, scanned, migrated });
+        Logger.info('stale_cleanup_completed', {
+            cleaned,
+            scanned,
+            migrated,
+            resolveRemaining: resolveBudget.remaining
+        });
         return { cleaned, scanned, migrated, skipped: false };
     } catch (e) {
         Logger.error('stale_cleanup_failed', e);
         return { cleaned, scanned, migrated, skipped: false, error: e instanceof Error ? e.message : String(e) };
     } finally {
         await env.TOPIC_MAP.delete(lockKey);
-    }
-}
-
-/** 请求到来时节流触发自动清理（模拟初始化后的后台巡检） */
-async function maybeRunStaleTopicCleanup(env) {
-    try {
-        const lastRun = Number(await env.TOPIC_MAP.get("stale_cleanup:last_run") || "0");
-        if (lastRun && Date.now() - lastRun < CONFIG.STALE_CLEANUP_INTERVAL_MS) return;
-        await cleanupStaleUnrepliedTopics(env);
-    } catch (e) {
-        Logger.error('stale_cleanup_trigger_failed', e);
     }
 }
 
@@ -734,8 +726,8 @@ export default {
         return new Response("Error: SUPERGROUP_ID must start with -100");
     }
 
-    // 初始化/请求入口自动巡检：清理长期无人回复且无对话的话题
-    ctx.waitUntil(maybeRunStaleTopicCleanup(normalizedEnv));
+    // 注意：不要在处理 webhook 前并行跑清理。
+    // 旧实现会在 waitUntil 里大量 forwardMessage，抢光子请求配额，导致验证/回信发不出去。
 
     if (request.method !== "POST") return new Response("OK");
 
@@ -1071,6 +1063,7 @@ async function handleAdminReply(msg, env, ctx) {
 
   // 仅允许管理员在群内操作与回信，防止任意群成员向用户私聊注入消息
   if (!senderId || !(await isAdminUser(env, senderId))) {
+      Logger.warn('admin_reply_rejected_not_admin', { senderId, threadId });
       return;
   }
 
@@ -1092,13 +1085,18 @@ async function handleAdminReply(msg, env, ctx) {
           const rec = await safeGetJSON(env, name, null);
           if (rec && Number(rec.thread_id) === Number(threadId)) {
               userId = Number(name.slice(5));
+              // 补建映射，避免下次再全量扫描
+              await env.TOPIC_MAP.put(`thread:${threadId}`, String(userId));
               break;
           }
       }
   }
 
   // 如果找不到用户，说明可能是在普通话题，或者数据丢失，直接返回
-  if (!userId) return; 
+  if (!userId) {
+      Logger.warn('admin_reply_user_not_found', { threadId, senderId, textPreview: text.slice(0, 30) });
+      return;
+  }
 
   // --- 指令区域 ---
 
@@ -1175,7 +1173,23 @@ async function handleAdminReply(msg, env, ctx) {
     await handleMediaGroup(msg, env, ctx, { direction: "t2p", targetChat: userId, threadId: undefined });
     return;
   }
-  await tgCall(env, "copyMessage", { chat_id: userId, from_chat_id: env.SUPERGROUP_ID, message_id: msg.message_id });
+  const copyRes = await tgCall(env, "copyMessage", {
+      chat_id: userId,
+      from_chat_id: env.SUPERGROUP_ID,
+      message_id: msg.message_id
+  });
+  if (!copyRes.ok) {
+      Logger.error('admin_copy_to_user_failed', copyRes.description, {
+          userId,
+          threadId,
+          messageId: msg.message_id
+      });
+      await tgCall(env, "sendMessage", {
+          chat_id: env.SUPERGROUP_ID,
+          message_thread_id: threadId,
+          text: `⚠️ 回信发送失败: ${copyRes.description || "unknown"}`
+      });
+  }
 }
 
 // ---------------- 验证模块 (纯本地) ----------------
@@ -1741,13 +1755,19 @@ async function tgCall(env, method, body, timeout = CONFIG.API_TIMEOUT_MS) {
 
       const result = await resp.json();
 
-      // 记录速率限制
-      if (!result.ok && result.description && result.description.includes('Too Many Requests')) {
-          const retryAfter = result.parameters?.retry_after || 5;
-          Logger.warn('telegram_api_rate_limit', {
-              method,
-              retryAfter
-          });
+      // 记录速率限制与失败，便于排障（成功路径不刷屏）
+      if (!result.ok) {
+          const desc = result.description || "";
+          if (desc.includes('Too Many Requests')) {
+              const retryAfter = result.parameters?.retry_after || 5;
+              Logger.warn('telegram_api_rate_limit', { method, retryAfter });
+          } else {
+              Logger.warn('telegram_api_not_ok', {
+                  method,
+                  description: desc,
+                  errorCode: result.error_code
+              });
+          }
       }
 
       return result;
