@@ -1,4 +1,4 @@
-// Cloudflare Worker：Telegram 双向机器人 v5.3
+// Cloudflare Worker：Telegram 双向机器人 v5.4
 
 // --- 配置常量 ---
 const CONFIG = {
@@ -21,7 +21,11 @@ const CONFIG = {
     MAX_CLEANUP_DISPLAY: 20,
     CLEANUP_LOCK_TTL_SECONDS: 1800,     // /cleanup 防并发锁 30 分钟
     MAX_RETRY_ATTEMPTS: 3,
-    THREAD_HEALTH_TTL_MS: 60000
+    THREAD_HEALTH_TTL_MS: 60000,
+    // 无人回复话题：按工作日（周一至周五）计算，满 5 个工作日后自动删除
+    STALE_UNREPLIED_BUSINESS_DAYS: 5,
+    STALE_CLEANUP_INTERVAL_MS: 6 * 60 * 60 * 1000, // 自动清理最短间隔 6 小时
+    STALE_CLEANUP_LOCK_TTL_SECONDS: 900
 };
 
 // 线程健康检查缓存，减少频繁探测请求
@@ -31,8 +35,9 @@ const topicCreateInFlight = new Map();
 // 管理员权限缓存（实例内）
 const adminStatusCache = new Map();
 
-// --- 本地题库 (15条) ---
+// --- 本地题库 (常识题，供人机验证随机抽取) ---
 const LOCAL_QUESTIONS = [
+    // 原有题目
     {"question": "冰融化后会变成什么？", "correct_answer": "水", "incorrect_answers": ["石头", "木头", "火"]},
     {"question": "正常人有几只眼睛？", "correct_answer": "2", "incorrect_answers": ["1", "3", "4"]},
     {"question": "以下哪个属于水果？", "correct_answer": "香蕉", "incorrect_answers": ["白菜", "猪肉", "大米"]},
@@ -47,7 +52,51 @@ const LOCAL_QUESTIONS = [
     {"question": "我们用什么器官来听声音？", "correct_answer": "耳朵", "incorrect_answers": ["眼睛", "鼻子", "嘴巴"]},
     {"question": "晴朗的天空通常是什么颜色的？", "correct_answer": "蓝色", "incorrect_answers": ["绿色", "红色", "紫色"]},
     {"question": "太阳从哪个方向升起？", "correct_answer": "东方", "incorrect_answers": ["西方", "南方", "北方"]},
-    {"question": "小狗发出的叫声通常是？", "correct_answer": "汪汪", "incorrect_answers": ["喵喵", "咩咩", "呱呱"]}
+    {"question": "小狗发出的叫声通常是？", "correct_answer": "汪汪", "incorrect_answers": ["喵喵", "咩咩", "呱呱"]},
+    // 算术补充
+    {"question": "3 加 4 等于几？", "correct_answer": "7", "incorrect_answers": ["5", "6", "8"]},
+    {"question": "9 减 3 等于几？", "correct_answer": "6", "incorrect_answers": ["3", "5", "7"]},
+    {"question": "4 乘以 2 等于几？", "correct_answer": "8", "incorrect_answers": ["6", "7", "10"]},
+    {"question": "12 除以 3 等于几？", "correct_answer": "4", "incorrect_answers": ["2", "3", "6"]},
+    {"question": "6 加 6 等于几？", "correct_answer": "12", "incorrect_answers": ["10", "11", "14"]},
+    {"question": "一周有几天？", "correct_answer": "7", "incorrect_answers": ["5", "6", "8"]},
+    {"question": "一年有几个月？", "correct_answer": "12", "incorrect_answers": ["10", "11", "13"]},
+    {"question": "一天有多少个小时？", "correct_answer": "24", "incorrect_answers": ["12", "20", "30"]},
+    // 自然与生活
+    {"question": "下雨时，人们通常会打什么？", "correct_answer": "伞", "incorrect_answers": ["扇子", "球拍", "扫帚"]},
+    {"question": "夜晚天空中最亮的天体通常是？", "correct_answer": "月亮", "incorrect_answers": ["火星", "云朵", "彩虹"]},
+    {"question": "蜜蜂最常采集的是什么？", "correct_answer": "花蜜", "incorrect_answers": ["沙子", "石头", "树叶"]},
+    {"question": "冬天水结冰后会变成什么？", "correct_answer": "冰", "incorrect_answers": ["蒸汽", "泥土", "沙子"]},
+    {"question": "消防车通常是什么颜色？", "correct_answer": "红色", "incorrect_answers": ["绿色", "紫色", "粉色"]},
+    {"question": "我们用什么写字？", "correct_answer": "笔", "incorrect_answers": ["勺子", "锤子", "钥匙"]},
+    {"question": "刷牙时主要清洁的是什么？", "correct_answer": "牙齿", "incorrect_answers": ["头发", "指甲", "眼镜"]},
+    {"question": "医院里给人看病的人通常叫什么？", "correct_answer": "医生", "incorrect_answers": ["厨师", "司机", "演员"]},
+    {"question": "学校里给学生上课的人通常叫什么？", "correct_answer": "老师", "incorrect_answers": ["警察", "邮递员", "飞行员"]},
+    // 动物与食物
+    {"question": "小猫发出的叫声通常是？", "correct_answer": "喵喵", "incorrect_answers": ["汪汪", "哞哞", "喔喔"]},
+    {"question": "以下哪个是常见的饮料？", "correct_answer": "牛奶", "incorrect_answers": ["汽油", "油漆", "水泥"]},
+    {"question": "以下哪个可以用来照明？", "correct_answer": "电灯", "incorrect_answers": ["枕头", "水杯", "鞋子"]},
+    {"question": "以下哪个是蔬菜？", "correct_answer": "胡萝卜", "incorrect_answers": ["苹果", "面包", "鸡蛋"]},
+    {"question": "鸟通常用什么飞翔？", "correct_answer": "翅膀", "incorrect_answers": ["鳍", "蹄子", "触角"]},
+    {"question": "牛发出的叫声通常是？", "correct_answer": "哞哞", "incorrect_answers": ["喵喵", "汪汪", "吱吱"]},
+    {"question": "以下哪个是常见主食？", "correct_answer": "米饭", "incorrect_answers": ["肥皂", "报纸", "电池"]},
+    // 颜色、方位与常识
+    {"question": "雪通常是什么颜色？", "correct_answer": "白色", "incorrect_answers": ["黑色", "绿色", "橙色"]},
+    {"question": "草通常是什么颜色？", "correct_answer": "绿色", "incorrect_answers": ["蓝色", "紫色", "灰色"]},
+    {"question": "太阳下山的方向是？", "correct_answer": "西方", "incorrect_answers": ["东方", "南方", "北方"]},
+    {"question": "人用什么器官来看东西？", "correct_answer": "眼睛", "incorrect_answers": ["耳朵", "鼻子", "手"]},
+    {"question": "人用什么器官来闻气味？", "correct_answer": "鼻子", "incorrect_answers": ["眼睛", "耳朵", "脚"]},
+    {"question": "以下哪个用于开门？", "correct_answer": "钥匙", "incorrect_answers": ["梳子", "勺子", "雨伞"]},
+    {"question": "以下哪个是交通工具？", "correct_answer": "火车", "incorrect_answers": ["桌子", "沙发", "衣柜"]},
+    {"question": "以下哪个会发出“嘀嗒”声？", "correct_answer": "时钟", "incorrect_answers": ["石头", "棉花", "镜子"]},
+    {"question": "书通常是用来做什么的？", "correct_answer": "阅读", "incorrect_answers": ["做饭", "游泳", "开车"]},
+    {"question": "以下哪个是季节？", "correct_answer": "春天", "incorrect_answers": ["星期一", "中午", "小时"]},
+    {"question": "以下哪个属于颜色？", "correct_answer": "黄色", "incorrect_answers": ["圆形", "方形", "三角形"]},
+    {"question": "电脑的主要输入设备之一是？", "correct_answer": "键盘", "incorrect_answers": ["轮胎", "锅盖", "枕头"]},
+    {"question": "手机通常可以用来做什么？", "correct_answer": "打电话", "incorrect_answers": ["做饭", "种地", "游泳"]},
+    {"question": "以下哪个是常见的天气现象？", "correct_answer": "下雨", "incorrect_answers": ["吃饭", "睡觉", "走路"]},
+    {"question": "以下哪个会在天上飞？", "correct_answer": "鸟", "incorrect_answers": ["鱼", "龟", "蜗牛"]},
+    {"question": "以下哪个通常用来喝水？", "correct_answer": "杯子", "incorrect_answers": ["鞋子", "帽子", "手套"]}
 ];
 
 // --- 辅助工具函数 ---
@@ -370,6 +419,306 @@ async function checkRateLimit(userId, env, action = 'message', limit = 20, windo
     return { allowed: true, remaining: limit - count - 1 };
 }
 
+/** 按东八区取星期几（0=周日 ... 6=周六） */
+function getShanghaiWeekday(ms) {
+    return new Date(ms + 8 * 3600 * 1000).getUTCDay();
+}
+
+/** 从起始时间起累加 N 个工作日（跳过周六日） */
+function addBusinessDays(startMs, days) {
+    let remaining = days;
+    let ts = startMs;
+    while (remaining > 0) {
+        ts += 24 * 60 * 60 * 1000;
+        const weekday = getShanghaiWeekday(ts);
+        if (weekday !== 0 && weekday !== 6) remaining--;
+    }
+    return ts;
+}
+
+function isStaleUnrepliedTopic(rec, now = Date.now()) {
+    if (!rec || !rec.thread_id) return false;
+    if (rec.has_dialogue) return false;
+    if (!rec.unreplied_since || !Number.isFinite(Number(rec.unreplied_since))) return false;
+    const deadline = addBusinessDays(Number(rec.unreplied_since), CONFIG.STALE_UNREPLIED_BUSINESS_DAYS);
+    return now >= deadline;
+}
+
+/** 从 Telegram 消息对象取接收时间（秒级 date → 毫秒） */
+function getMessageReceiveTimeMs(msg) {
+    const sec = Number(msg?.date);
+    if (!Number.isFinite(sec) || sec <= 0) return null;
+    return sec * 1000;
+}
+
+/**
+ * 从话题内早期消息还原「用户消息接收时间」。
+ * 话题内多为从私聊 forward 过来的消息，可读取 forward_origin.date / forward_date。
+ */
+async function resolveTopicReceiveTimeMs(env, threadId) {
+    const base = Number(threadId);
+    if (!Number.isFinite(base)) return null;
+
+    let earliest = null;
+    // 话题根消息 + 随后几条，通常能覆盖首条用户消息
+    for (let offset = 0; offset <= 8; offset++) {
+        const messageId = base + offset;
+        const res = await tgCall(env, "forwardMessage", {
+            chat_id: env.SUPERGROUP_ID,
+            from_chat_id: env.SUPERGROUP_ID,
+            message_id: messageId,
+            message_thread_id: threadId
+        });
+
+        if (!res.ok || !res.result?.message_id) continue;
+
+        try {
+            await tgCall(env, "deleteMessage", {
+                chat_id: env.SUPERGROUP_ID,
+                message_id: res.result.message_id
+            });
+        } catch (_) {
+            // 探测副本删失败不影响主流程
+        }
+
+        const originSec = Number(res.result.forward_origin?.date ?? res.result.forward_date);
+        if (!Number.isFinite(originSec) || originSec <= 0) continue;
+
+        const ms = originSec * 1000;
+        if (earliest === null || ms < earliest) earliest = ms;
+        // 已拿到首条可判定时间的用户消息即可
+        if (offset > 0) break;
+    }
+
+    return earliest;
+}
+
+/**
+ * 用户发来消息且尚无管理员回复时，按「消息接收时间」记录等待起点。
+ * 若已有更早的 unreplied_since，则保留更早者（以首条未回复消息为准）。
+ */
+async function markUserUnreplied(env, userKey, rec, receivedAtMs = null) {
+    if (!rec || rec.has_dialogue) return rec;
+
+    let ts = Number(receivedAtMs);
+    let resolvedFromTopic = false;
+    if (!Number.isFinite(ts) || ts <= 0) {
+        ts = await resolveTopicReceiveTimeMs(env, rec.thread_id);
+        resolvedFromTopic = Number.isFinite(ts) && ts > 0;
+    }
+    if (!Number.isFinite(ts) || ts <= 0) return rec;
+
+    const existing = Number(rec.unreplied_since);
+    if (Number.isFinite(existing) && existing > 0 && existing <= ts && rec.receive_time_resolved) {
+        return rec;
+    }
+
+    const next = {
+        ...rec,
+        track_stale: true,
+        has_dialogue: false,
+        unreplied_since: (Number.isFinite(existing) && existing > 0 && existing < ts) ? existing : ts,
+        receive_time_resolved: true
+    };
+    // 若已有更早值且已解析过，无需写回
+    if (rec.unreplied_since === next.unreplied_since && rec.receive_time_resolved && rec.track_stale) {
+        return rec;
+    }
+
+    await env.TOPIC_MAP.put(userKey, JSON.stringify(next));
+    if (resolvedFromTopic) {
+        Logger.debug('unreplied_since_resolved_from_topic', {
+            threadId: rec.thread_id,
+            unrepliedSince: next.unreplied_since
+        });
+    }
+    return next;
+}
+
+/**
+ * 确保话题已按「消息接收时间」开始未回复计时。
+ * 旧话题会尝试从话题内消息还原接收时间；永久信任用户直接保护。
+ */
+async function ensureUnrepliedTracking(env, userKey, rec, userId) {
+    if (!rec || !rec.thread_id || rec.has_dialogue) return rec;
+
+    if (userId !== undefined && userId !== null) {
+        const verifyStatus = await env.TOPIC_MAP.get(`verified:${userId}`);
+        if (verifyStatus === "trusted") {
+            const protectedRec = {
+                ...rec,
+                track_stale: true,
+                has_dialogue: true,
+                unreplied_since: null,
+                receive_time_resolved: true
+            };
+            await env.TOPIC_MAP.put(userKey, JSON.stringify(protectedRec));
+            Logger.info('legacy_topic_protected_trusted', { userId, threadId: rec.thread_id });
+            return protectedRec;
+        }
+    }
+
+    // 已按真实接收时间校准过，直接用于是否到期判断
+    if (rec.unreplied_since && rec.receive_time_resolved) return rec;
+
+    const receivedAt = await resolveTopicReceiveTimeMs(env, rec.thread_id);
+    if (!receivedAt) {
+        Logger.warn('legacy_topic_receive_time_unresolved', {
+            userId,
+            threadId: rec.thread_id,
+            title: rec.title || "未知"
+        });
+        return rec;
+    }
+
+    const before = rec.unreplied_since;
+    const next = await markUserUnreplied(env, userKey, rec, receivedAt);
+    if (!before && next?.unreplied_since) {
+        Logger.info('legacy_topic_stale_tracking_started', {
+            userId,
+            threadId: rec.thread_id,
+            title: rec.title || "未知",
+            unrepliedSince: next.unreplied_since
+        });
+    }
+    return next;
+}
+
+/** 管理员真正回复用户后，标记为已有对话，禁止自动删除 */
+async function markTopicHasDialogue(env, userId) {
+    const userKey = `user:${userId}`;
+    const rec = await safeGetJSON(env, userKey, null);
+    if (!rec || rec.has_dialogue) return;
+    rec.has_dialogue = true;
+    rec.track_stale = true;
+    rec.unreplied_since = null;
+    await env.TOPIC_MAP.put(userKey, JSON.stringify(rec));
+    Logger.info('topic_marked_has_dialogue', { userId, threadId: rec.thread_id });
+}
+
+async function deleteUserTopicRecord(env, { userId, userKey, threadId, title }) {
+    if (threadId !== undefined && threadId !== null) {
+        try {
+            await tgCall(env, "deleteForumTopic", {
+                chat_id: env.SUPERGROUP_ID,
+                message_thread_id: threadId
+            });
+        } catch (e) {
+            Logger.warn('delete_forum_topic_failed', {
+                userId,
+                threadId,
+                error: e instanceof Error ? e.message : String(e)
+            });
+        }
+        await env.TOPIC_MAP.delete(`thread:${threadId}`);
+        await env.TOPIC_MAP.delete(`thread_ok:${threadId}`);
+        threadHealthCache.delete(threadId);
+    }
+
+    if (userKey) await env.TOPIC_MAP.delete(userKey);
+    if (userId !== undefined && userId !== null) {
+        await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
+        await env.TOPIC_MAP.delete(`retry:${userId}`);
+        await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
+    }
+
+    Logger.info('stale_unreplied_topic_deleted', { userId, threadId, title });
+}
+
+/**
+ * 自动清理：用户发过消息但管理员从未回复，且已满 5 个工作日的话题。
+ * 计时起点为消息实际接收时间（旧话题会尝试从话题内消息还原）。
+ * 已有双向对话 / 永久信任用户一律保留。
+ */
+async function cleanupStaleUnrepliedTopics(env) {
+    const lockKey = "stale_cleanup:lock";
+    const locked = await env.TOPIC_MAP.get(lockKey);
+    if (locked) {
+        Logger.debug('stale_cleanup_skipped_locked');
+        return { cleaned: 0, skipped: true };
+    }
+
+    await env.TOPIC_MAP.put(lockKey, "1", { expirationTtl: CONFIG.STALE_CLEANUP_LOCK_TTL_SECONDS });
+    let cleaned = 0;
+    let scanned = 0;
+    let migrated = 0;
+
+    try {
+        let cursor = undefined;
+        const now = Date.now();
+        do {
+            const result = await env.TOPIC_MAP.list({ prefix: "user:", cursor });
+            const names = (result.keys || []).map(k => k.name);
+            scanned += names.length;
+
+            for (let i = 0; i < names.length; i += CONFIG.CLEANUP_BATCH_SIZE) {
+                const batch = names.slice(i, i + CONFIG.CLEANUP_BATCH_SIZE);
+                const results = await Promise.allSettled(batch.map(async (name) => {
+                    let rec = await safeGetJSON(env, name, null);
+                    if (!rec || !rec.thread_id) return { migrated: false, cleaned: false };
+
+                    const userId = name.slice(5);
+                    const beforeSince = rec.unreplied_since;
+                    rec = await ensureUnrepliedTracking(env, name, rec, userId);
+                    const didMigrate = !beforeSince && !!rec?.unreplied_since;
+
+                    if (!rec || rec.has_dialogue || !isStaleUnrepliedTopic(rec, now)) {
+                        return { migrated: didMigrate, cleaned: false };
+                    }
+
+                    await deleteUserTopicRecord(env, {
+                        userId,
+                        userKey: name,
+                        threadId: rec.thread_id,
+                        title: rec.title || "未知"
+                    });
+                    return { migrated: didMigrate, cleaned: true, userId, threadId: rec.thread_id };
+                }));
+
+                for (const result of results) {
+                    if (result.status === "fulfilled" && result.value) {
+                        if (result.value.migrated) migrated++;
+                        if (result.value.cleaned) cleaned++;
+                    }
+                    if (result.status === "rejected") {
+                        Logger.error('stale_cleanup_batch_error', result.reason);
+                    }
+                }
+            }
+
+            cursor = result.list_complete ? undefined : result.cursor;
+        } while (cursor);
+
+        await env.TOPIC_MAP.put("stale_cleanup:last_run", String(Date.now()));
+        Logger.info('stale_cleanup_completed', { cleaned, scanned, migrated });
+        return { cleaned, scanned, migrated, skipped: false };
+    } catch (e) {
+        Logger.error('stale_cleanup_failed', e);
+        return { cleaned, scanned, migrated, skipped: false, error: e instanceof Error ? e.message : String(e) };
+    } finally {
+        await env.TOPIC_MAP.delete(lockKey);
+    }
+}
+
+/** 请求到来时节流触发自动清理（模拟初始化后的后台巡检） */
+async function maybeRunStaleTopicCleanup(env) {
+    try {
+        const lastRun = Number(await env.TOPIC_MAP.get("stale_cleanup:last_run") || "0");
+        if (lastRun && Date.now() - lastRun < CONFIG.STALE_CLEANUP_INTERVAL_MS) return;
+        await cleanupStaleUnrepliedTopics(env);
+    } catch (e) {
+        Logger.error('stale_cleanup_trigger_failed', e);
+    }
+}
+
+function normalizeEnv(env) {
+    return {
+        ...env,
+        SUPERGROUP_ID: String(env.SUPERGROUP_ID),
+        BOT_TOKEN: String(env.BOT_TOKEN)
+    };
+}
+
 export default {
   async fetch(request, env, ctx) {
     // 环境自检
@@ -378,16 +727,15 @@ export default {
     if (!env.SUPERGROUP_ID) return new Response("Error: SUPERGROUP_ID not set.");
 
     // 【修复 #7】规范化环境变量，统一为字符串类型
-    const normalizedEnv = {
-        ...env,
-        SUPERGROUP_ID: String(env.SUPERGROUP_ID),
-        BOT_TOKEN: String(env.BOT_TOKEN)
-    };
+    const normalizedEnv = normalizeEnv(env);
 
     // 验证 SUPERGROUP_ID 格式
     if (!normalizedEnv.SUPERGROUP_ID.startsWith("-100")) {
         return new Response("Error: SUPERGROUP_ID must start with -100");
     }
+
+    // 初始化/请求入口自动巡检：清理长期无人回复且无对话的话题
+    ctx.waitUntil(maybeRunStaleTopicCleanup(normalizedEnv));
 
     if (request.method !== "POST") return new Response("OK");
 
@@ -455,6 +803,13 @@ export default {
     }
 
     return new Response("OK");
+  },
+
+  // Cron 触发（需在 wrangler.toml / Dashboard 配置 triggers.crons）
+  async scheduled(event, env, ctx) {
+    if (!env.TOPIC_MAP || !env.BOT_TOKEN || !env.SUPERGROUP_ID) return;
+    const normalizedEnv = normalizeEnv(env);
+    ctx.waitUntil(cleanupStaleUnrepliedTopics(normalizedEnv));
   },
 };
 
@@ -590,6 +945,7 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
     }
 
     if (msg.media_group_id) {
+        rec = await markUserUnreplied(env, key, rec, getMessageReceiveTimeMs(msg));
         await handleMediaGroup(msg, env, ctx, {
             direction: "p2t",
             targetChat: env.SUPERGROUP_ID,
@@ -692,13 +1048,20 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
         if (desc.includes("not enough rights")) throw new Error("机器人权限不足 (需 Manage Topics)");
 
         // 如果forwardMessage失败，尝试使用copyMessage作为降级方案
-        await tgCall(env, "copyMessage", {
+        const copyRes = await tgCall(env, "copyMessage", {
             chat_id: env.SUPERGROUP_ID,
             from_chat_id: userId,
             message_id: msg.message_id,
             message_thread_id: rec.thread_id
         });
+        if (copyRes.ok) {
+            await markUserUnreplied(env, key, rec, getMessageReceiveTimeMs(msg));
+        }
+        return;
     }
+
+    // 转发成功：按消息接收时间开始计算“长期未回复”等待时间
+    await markUserUnreplied(env, key, rec, getMessageReceiveTimeMs(msg));
 }
 
 async function handleAdminReply(msg, env, ctx) {
@@ -772,6 +1135,7 @@ async function handleAdminReply(msg, env, ctx) {
   if (text === "/trust") {
       await env.TOPIC_MAP.put(`verified:${userId}`, "trusted");
       await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
+      await markTopicHasDialogue(env, userId);
       await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🌟 **已设置永久信任**", parse_mode: "Markdown" });
       return;
   }
@@ -793,13 +1157,20 @@ async function handleAdminReply(msg, env, ctx) {
       const userRec = await safeGetJSON(env, userKey, null);
       const verifyStatus = await env.TOPIC_MAP.get(`verified:${userId}`);
       const banStatus = await env.TOPIC_MAP.get(`banned:${userId}`);
+      const dialogueStatus = userRec?.has_dialogue
+          ? "✅ 已有对话（不会自动删除）"
+          : (userRec?.unreplied_since
+              ? `⏳ 等待回复中（自 ${new Date(Number(userRec.unreplied_since) + 8 * 3600 * 1000).toISOString().slice(0, 10)} 起，满5个工作日未回复将自动清理）`
+              : "📭 尚未开始未回复计时");
 
-      const info = `👤 **用户信息**\nUID: \`${userId}\`\nTopic ID: \`${threadId}\`\n话题标题: ${userRec?.title || "未知"}\n验证状态: ${verifyStatus ? (verifyStatus === 'trusted' ? '🌟 永久信任' : '✅ 已验证') : '❌ 未验证'}\n封禁状态: ${banStatus ? '🚫 已封禁' : '✅ 正常'}\nLink: [点击私聊](tg://user?id=${userId})`;
+      const info = `👤 **用户信息**\nUID: \`${userId}\`\nTopic ID: \`${threadId}\`\n话题标题: ${userRec?.title || "未知"}\n验证状态: ${verifyStatus ? (verifyStatus === 'trusted' ? '🌟 永久信任' : '✅ 已验证') : '❌ 未验证'}\n封禁状态: ${banStatus ? '🚫 已封禁' : '✅ 正常'}\n对话状态: ${dialogueStatus}\nLink: [点击私聊](tg://user?id=${userId})`;
       await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: info, parse_mode: "Markdown" });
       return;
   }
 
-  // 转发管理员消息给用户
+  // 转发管理员消息给用户（视为已有对话，后续不再自动删除该话题）
+  await markTopicHasDialogue(env, userId);
+
   if (msg.media_group_id) {
     await handleMediaGroup(msg, env, ctx, { direction: "t2p", targetChat: userId, threadId: undefined });
     return;
@@ -1247,7 +1618,16 @@ async function createTopic(from, key, env, userId) {
     if (!env.SUPERGROUP_ID.toString().startsWith("-100")) throw new Error("SUPERGROUP_ID必须以-100开头");
     const res = await tgCall(env, "createForumTopic", { chat_id: env.SUPERGROUP_ID, name: title });
     if (!res.ok) throw new Error(`创建话题失败: ${res.description}`);
-    const rec = { thread_id: res.result.message_thread_id, title, closed: false };
+    const rec = {
+        thread_id: res.result.message_thread_id,
+        title,
+        closed: false,
+        // 新话题参与“长期未回复自动清理”；已有对话后永不自动删除
+        track_stale: true,
+        has_dialogue: false,
+        unreplied_since: null,
+        created_at: Date.now()
+    };
     await env.TOPIC_MAP.put(key, JSON.stringify(rec));
     if (userId) {
         await env.TOPIC_MAP.put(`thread:${rec.thread_id}`, String(userId));
