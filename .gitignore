@@ -1,0 +1,16 @@
+# macOS
+.DS_Store
+
+# Wrangler 本地缓存/状态（含账号缓存，不要提交）
+.wrangler/
+
+# 本地密钥（若有）
+.dev.vars
+.env
+.env.*
+
+# 依赖与杂项
+node_modules/
+*.log
+.idea/
+.vscode/

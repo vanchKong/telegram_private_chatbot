@@ -333,6 +333,8 @@ async function resetUserVerificationAndRequireReverify(env, { userId, userKey, o
     });
 
     await sendVerificationChallenge(userId, env, pendingMsgId || null);
+    // 供调用方识别：本轮消息未真正送达话题
+    return { reset: true, reason };
 }
 
 function parseAdminIdAllowlist(env) {
@@ -784,6 +786,17 @@ export default {
             await updateThreadStatus(msg.message_thread_id, false, normalizedEnv);
             return new Response("OK");
         }
+        // 创建/编辑话题等服务消息不能 copy，也绝不能当管理员回信转发
+        if (
+            msg.forum_topic_created ||
+            msg.forum_topic_edited ||
+            msg.general_forum_topic_hidden ||
+            msg.general_forum_topic_unhidden ||
+            msg.forum_topic_closed ||
+            msg.forum_topic_reopened
+        ) {
+            return new Response("OK");
+        }
         // 【修复】支持 General 话题和普通话题
         // General 话题的 message_thread_id 可能不存在，或者等于 1
         const text = (msg.text || "").trim();
@@ -846,15 +859,16 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
     const needsVerify = await env.TOPIC_MAP.get(`needs_verify:${userId}`);
     if (needsVerify) {
         await sendVerificationChallenge(userId, env, msg.message_id || null);
-        return;
+        return { ok: false, reason: "needs_verify" };
     }
 
     // 【修复 #4】使用安全的 JSON 解析
     let rec = await safeGetJSON(env, key, null);
+    let justCreated = false;
 
     if (rec && rec.closed) {
         await tgCall(env, "sendMessage", { chat_id: userId, text: "🚫 当前对话已被管理员关闭。" });
-        return;
+        return { ok: false, reason: "closed" };
     }
 
     // 【修复 #5】重试计数器，防止无限循环
@@ -867,7 +881,7 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
             text: "❌ 系统繁忙，请稍后再试。"
         });
         await env.TOPIC_MAP.delete(retryKey);
-        return;
+        return { ok: false, reason: "retry_exhausted" };
     }
 
     if (!rec || !rec.thread_id) {
@@ -875,6 +889,8 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
         if (!rec || !rec.thread_id) {
             throw new Error("创建话题失败");
         }
+        justCreated = true;
+        Logger.info('topic_created_for_user', { userId, threadId: rec.thread_id, title: rec.title });
     }
 
     // 补建 thread->user 映射（兼容旧数据）
@@ -886,8 +902,8 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
     }
 
     // 【修复1】验证话题是否仍然存在（带缓存，降低探测频率）
-    // 当话题被删除后，KV中的thread_id仍然存在，但实际话题已不可用
-    if (rec && rec.thread_id) {
+    // 刚创建的话题跳过探测：Telegram 常不回 message_thread_id，旧逻辑会误判并删掉话题形成死循环
+    if (rec && rec.thread_id && !justCreated) {
         const cacheKey = rec.thread_id;
         const now = Date.now();
         const cached = threadHealthCache.get(cacheKey);
@@ -902,7 +918,8 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
             } else {
             const probe = await probeForumThread(env, rec.thread_id, { userId, reason: "health_check" });
 
-            if (probe.status === "redirected" || probe.status === "missing" || probe.status === "missing_thread_id") {
+            // 仅在明确缺失/重定向时重置；missing_thread_id 过于常见，不能当作话题已死
+            if (probe.status === "redirected" || probe.status === "missing") {
                     await resetUserVerificationAndRequireReverify(env, {
                         userId,
                         userKey: key,
@@ -910,7 +927,15 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
                         pendingMsgId: msg.message_id,
                         reason: `health_check:${probe.status}`
                     });
-                    return;
+                    return { ok: false, reason: `health_check:${probe.status}` };
+            } else if (probe.status === "missing_thread_id") {
+                Logger.warn('topic_health_probe_missing_thread_id_ignored', {
+                    userId,
+                    threadId: rec.thread_id
+                });
+                // 乐观放行，避免误杀有效话题
+                threadHealthCache.set(cacheKey, { ts: now, ok: true });
+                await env.TOPIC_MAP.put(kvHealthKey, "1", { expirationTtl: Math.ceil(CONFIG.THREAD_HEALTH_TTL_MS / 1000) });
             } else if (probe.status === "probe_invalid") {
                 Logger.warn('topic_health_probe_invalid_message', {
                     userId,
@@ -943,7 +968,7 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
             targetChat: env.SUPERGROUP_ID,
             threadId: rec.thread_id
         });
-        return;
+        return { ok: true, threadId: rec.thread_id };
     }
 
     const res = await tgCall(env, "forwardMessage", {
@@ -980,39 +1005,55 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
             pendingMsgId: msg.message_id,
             reason: "forward_redirected_to_general"
         });
-        return;
+        return { ok: false, reason: "forward_redirected_to_general" };
     }
 
-    // 兜底：部分情况下 Telegram 返回 ok 但不带 message_thread_id（可能已落入 General）
+    // 兜底：部分情况下 Telegram 返回 ok 但不带 message_thread_id
+    // 刚创建的话题常见此现象，不能直接拆掉重建；仅对旧话题且探测明确失败时重置
     if (res.ok && (resThreadId === undefined || resThreadId === null)) {
-        const probe = await probeForumThread(env, rec.thread_id, { userId, reason: "forward_result_missing_thread_id" });
-        if (probe.status !== "ok") {
-            Logger.warn('forward_suspected_redirect_or_missing', {
+        if (justCreated) {
+            Logger.warn('forward_missing_thread_id_after_create_ignored', {
+                userId,
+                expectedThreadId: rec.thread_id
+            });
+        } else {
+            const probe = await probeForumThread(env, rec.thread_id, {
+                userId,
+                reason: "forward_result_missing_thread_id",
+                doubleCheckOnMissingThreadId: true
+            });
+            if (probe.status === "missing" || probe.status === "redirected") {
+                Logger.warn('forward_suspected_redirect_or_missing', {
+                    userId,
+                    expectedThreadId: rec.thread_id,
+                    probeStatus: probe.status,
+                    probeDescription: probe.description
+                });
+
+                if (res.result?.message_id) {
+                    try {
+                        await tgCall(env, "deleteMessage", {
+                            chat_id: env.SUPERGROUP_ID,
+                            message_id: res.result.message_id
+                        });
+                    } catch (e) {
+                        // 删除失败不影响重发
+                    }
+                }
+                await resetUserVerificationAndRequireReverify(env, {
+                    userId,
+                    userKey: key,
+                    oldThreadId: rec.thread_id,
+                    pendingMsgId: msg.message_id,
+                    reason: `forward_missing_thread_id:${probe.status}`
+                });
+                return { ok: false, reason: `forward_missing_thread_id:${probe.status}` };
+            }
+            Logger.warn('forward_missing_thread_id_probe_nonfatal', {
                 userId,
                 expectedThreadId: rec.thread_id,
-                probeStatus: probe.status,
-                probeDescription: probe.description
+                probeStatus: probe.status
             });
-
-            // 尽量删除误投消息（通常在 General）
-            if (res.result?.message_id) {
-                try {
-                    await tgCall(env, "deleteMessage", {
-                        chat_id: env.SUPERGROUP_ID,
-                        message_id: res.result.message_id
-                    });
-                } catch (e) {
-                    // 删除失败不影响重发
-                }
-            }
-            await resetUserVerificationAndRequireReverify(env, {
-                userId,
-                userKey: key,
-                oldThreadId: rec.thread_id,
-                pendingMsgId: msg.message_id,
-                reason: `forward_missing_thread_id:${probe.status}`
-            });
-            return;
         }
     }
 
@@ -1033,7 +1074,7 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
                 pendingMsgId: msg.message_id,
                 reason: "forward_failed_topic_missing"
             });
-            return;
+            return { ok: false, reason: "forward_failed_topic_missing" };
         }
 
         if (desc.includes("chat not found")) throw new Error(`群组ID错误: ${env.SUPERGROUP_ID}`);
@@ -1048,18 +1089,48 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
         });
         if (copyRes.ok) {
             await markUserUnreplied(env, key, rec, getMessageReceiveTimeMs(msg));
+            return { ok: true, threadId: rec.thread_id, via: "copyMessage" };
         }
-        return;
+        Logger.error('forward_and_copy_failed', copyRes.description, {
+            userId,
+            threadId: rec.thread_id,
+            forwardDescription: res.description
+        });
+        return { ok: false, reason: "forward_and_copy_failed" };
     }
 
     // 转发成功：按消息接收时间开始计算“长期未回复”等待时间
     await markUserUnreplied(env, key, rec, getMessageReceiveTimeMs(msg));
+    return { ok: true, threadId: rec.thread_id };
 }
 
 async function handleAdminReply(msg, env, ctx) {
   const threadId = msg.message_thread_id;
   const text = (msg.text || "").trim();
   const senderId = msg.from?.id;
+
+  // 忽略机器人自身消息（含 createForumTopic 产生的话题根服务消息）
+  if (msg.from?.is_bot) {
+      Logger.debug('admin_reply_ignored_bot_message', {
+          threadId,
+          messageId: msg.message_id,
+          senderId
+      });
+      return;
+  }
+
+  // 话题根消息的 message_id 通常等于 message_thread_id，不可复制，也不是管理员回信
+  if (
+      threadId &&
+      Number(msg.message_id) === Number(threadId) &&
+      !(text && text.startsWith("/"))
+  ) {
+      Logger.debug('admin_reply_ignored_topic_root', {
+          threadId,
+          messageId: msg.message_id
+      });
+      return;
+  }
 
   // 仅允许管理员在群内操作与回信，防止任意群成员向用户私聊注入消息
   if (!senderId || !(await isAdminUser(env, senderId))) {
@@ -1173,23 +1244,81 @@ async function handleAdminReply(msg, env, ctx) {
     await handleMediaGroup(msg, env, ctx, { direction: "t2p", targetChat: userId, threadId: undefined });
     return;
   }
-  const copyRes = await tgCall(env, "copyMessage", {
-      chat_id: userId,
-      from_chat_id: env.SUPERGROUP_ID,
-      message_id: msg.message_id
-  });
-  if (!copyRes.ok) {
-      Logger.error('admin_copy_to_user_failed', copyRes.description, {
+
+  const delivered = await deliverAdminMessageToUser(env, msg, userId);
+  if (!delivered.ok) {
+      Logger.error('admin_deliver_to_user_failed', delivered.description, {
           userId,
           threadId,
-          messageId: msg.message_id
+          messageId: msg.message_id,
+          via: delivered.via
       });
       await tgCall(env, "sendMessage", {
           chat_id: env.SUPERGROUP_ID,
           message_thread_id: threadId,
-          text: `⚠️ 回信发送失败: ${copyRes.description || "unknown"}`
+          text: `⚠️ 回信发送失败: ${delivered.description || "unknown"}`
       });
   }
+}
+
+/** 管理员消息送达用户：优先 copy，失败则按类型降级重发 */
+async function deliverAdminMessageToUser(env, msg, userId) {
+    const copyRes = await tgCall(env, "copyMessage", {
+        chat_id: userId,
+        from_chat_id: env.SUPERGROUP_ID,
+        message_id: msg.message_id
+    });
+    if (copyRes.ok) return { ok: true, via: "copyMessage" };
+
+    const desc = normalizeTgDescription(copyRes.description);
+    Logger.warn('admin_copy_fallback', {
+        userId,
+        messageId: msg.message_id,
+        description: copyRes.description
+    });
+
+    // 文本
+    if (msg.text) {
+        const res = await tgCall(env, "sendMessage", { chat_id: userId, text: msg.text });
+        return { ok: res.ok, via: "sendMessage", description: res.description || copyRes.description };
+    }
+
+    // 图片
+    if (msg.photo && msg.photo.length > 0) {
+        const res = await tgCall(env, "sendPhoto", {
+            chat_id: userId,
+            photo: msg.photo[msg.photo.length - 1].file_id,
+            caption: msg.caption || ""
+        });
+        return { ok: res.ok, via: "sendPhoto", description: res.description || copyRes.description };
+    }
+
+    // 其他常见媒体
+    const mediaMap = [
+        ["document", "sendDocument", "document"],
+        ["video", "sendVideo", "video"],
+        ["animation", "sendAnimation", "animation"],
+        ["audio", "sendAudio", "audio"],
+        ["voice", "sendVoice", "voice"],
+        ["sticker", "sendSticker", "sticker"]
+    ];
+    for (const [field, method, bodyKey] of mediaMap) {
+        if (!msg[field]) continue;
+        const body = { chat_id: userId, [bodyKey]: msg[field].file_id };
+        if (msg.caption && method !== "sendSticker") body.caption = msg.caption;
+        const res = await tgCall(env, method, body);
+        return { ok: res.ok, via: method, description: res.description || copyRes.description };
+    }
+
+    // 仍失败（多为服务消息/受保护内容）
+    if (desc.includes("can't be copied") || desc.includes("message to copy not found")) {
+        return {
+            ok: false,
+            via: "none",
+            description: "该消息无法转发给用户（可能是系统消息或受保护内容），请直接输入文字重试"
+        };
+    }
+    return { ok: false, via: "copyMessage", description: copyRes.description };
 }
 
 // ---------------- 验证模块 (纯本地) ----------------
@@ -1401,9 +1530,18 @@ async function handleCallbackQuery(query, env, ctx) {
                             message_id: pendingId,
                             chat: { id: userId, type: "private" },
                             from: query.from,
+                            date: query.message?.date
                         };
 
-                        await forwardToTopic(fakeMsg, userId, `user:${userId}`, env, ctx);
+                        const fwd = await forwardToTopic(fakeMsg, userId, `user:${userId}`, env, ctx);
+                        if (!fwd || !fwd.ok) {
+                            Logger.warn('pending_forward_not_delivered', {
+                                userId,
+                                messageId: pendingId,
+                                reason: fwd?.reason
+                            });
+                            continue;
+                        }
                         await env.TOPIC_MAP.put(forwardedKey, "1", { expirationTtl: 3600 });
                         forwardedCount++;
                     }
@@ -1646,6 +1784,13 @@ async function createTopic(from, key, env, userId) {
     if (userId) {
         await env.TOPIC_MAP.put(`thread:${rec.thread_id}`, String(userId));
     }
+    // 新建话题先标记健康，避免紧接着的探测因 Telegram 偶发缺字段而误删
+    threadHealthCache.set(rec.thread_id, { ts: Date.now(), ok: true });
+    await env.TOPIC_MAP.put(
+        `thread_ok:${rec.thread_id}`,
+        "1",
+        { expirationTtl: Math.ceil(CONFIG.THREAD_HEALTH_TTL_MS / 1000) }
+    );
     return rec;
 }
 
