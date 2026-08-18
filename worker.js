@@ -31,7 +31,8 @@ const CONFIG = {
     STALE_DELETE_GAP_MS: 500,
     STALE_DELETE_MAX_RETRY: 2,
     STALE_CLEANUP_MAX_ROUNDS: 40,
-    STALE_CLEANUP_CONTINUE_HEADER: "x-stale-cleanup-continue"
+    STALE_CLEANUP_CONTINUE_HEADER: "x-stale-cleanup-continue",
+    MESSAGE_LINK_TTL_SECONDS: 90 * 24 * 60 * 60
 };
 
 // 线程健康检查缓存，减少频繁探测请求
@@ -254,6 +255,39 @@ async function getOrCreateUserTopicRec(from, key, env, userId) {
 function withMessageThreadId(body, threadId) {
     if (threadId === undefined || threadId === null) return body;
     return { ...body, message_thread_id: threadId };
+}
+
+function getUserToTopicMapKey(userId, privateMessageId) {
+    return `msgmap:u2t:${userId}:${privateMessageId}`;
+}
+
+function getTopicToUserMapKey(userId, topicMessageId) {
+    return `msgmap:t2u:${userId}:${topicMessageId}`;
+}
+
+async function saveMessageLink(env, { userId, privateMessageId, topicMessageId }) {
+    if (!userId || !privateMessageId || !topicMessageId) return;
+    const ttl = CONFIG.MESSAGE_LINK_TTL_SECONDS;
+    await Promise.all([
+        env.TOPIC_MAP.put(getUserToTopicMapKey(userId, privateMessageId), String(topicMessageId), { expirationTtl: ttl }),
+        env.TOPIC_MAP.put(getTopicToUserMapKey(userId, topicMessageId), String(privateMessageId), { expirationTtl: ttl })
+    ]);
+}
+
+async function resolveTopicReplyTarget(env, userId, msg) {
+    const replyId = msg?.reply_to_message?.message_id;
+    if (!userId || !replyId) return null;
+    const mapped = await env.TOPIC_MAP.get(getUserToTopicMapKey(userId, replyId));
+    const target = Number(mapped);
+    return Number.isFinite(target) ? target : null;
+}
+
+async function resolvePrivateReplyTarget(env, userId, msg) {
+    const replyId = msg?.reply_to_message?.message_id;
+    if (!userId || !replyId) return null;
+    const mapped = await env.TOPIC_MAP.get(getTopicToUserMapKey(userId, replyId));
+    const target = Number(mapped);
+    return Number.isFinite(target) ? target : null;
 }
 
 async function probeForumThread(env, expectedThreadId, { userId, reason, doubleCheckOnMissingThreadId = true } = {}) {
@@ -1164,6 +1198,8 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
         }
     }
 
+    const replyToTopicMessageId = await resolveTopicReplyTarget(env, userId, msg);
+
     if (msg.media_group_id) {
         rec = await markUserUnreplied(env, key, rec, getMessageReceiveTimeMs(msg));
         await handleMediaGroup(msg, env, ctx, {
@@ -1174,12 +1210,16 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
         return { ok: true, threadId: rec.thread_id };
     }
 
-    const res = await tgCall(env, "forwardMessage", {
+    const forwardBody = {
         chat_id: env.SUPERGROUP_ID,
         from_chat_id: userId,
         message_id: msg.message_id,
         message_thread_id: rec.thread_id,
-    });
+    };
+    if (replyToTopicMessageId) {
+        forwardBody.reply_to_message_id = replyToTopicMessageId;
+    }
+    const res = await tgCall(env, "forwardMessage", forwardBody);
 
     // 检测 Telegram 静默重定向到 General 的情况
     const resThreadId = res.result?.message_thread_id;
@@ -1288,10 +1328,18 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
             chat_id: env.SUPERGROUP_ID,
             from_chat_id: userId,
             message_id: msg.message_id,
-            message_thread_id: rec.thread_id
+            message_thread_id: rec.thread_id,
+            ...(replyToTopicMessageId ? { reply_to_message_id: replyToTopicMessageId } : {})
         });
         if (copyRes.ok) {
             await markUserUnreplied(env, key, rec, getMessageReceiveTimeMs(msg));
+            if (copyRes.result?.message_id) {
+                await saveMessageLink(env, {
+                    userId,
+                    privateMessageId: msg.message_id,
+                    topicMessageId: copyRes.result.message_id
+                });
+            }
             return { ok: true, threadId: rec.thread_id, via: "copyMessage" };
         }
         Logger.error('forward_and_copy_failed', copyRes.description, {
@@ -1304,6 +1352,13 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
 
     // 转发成功：按消息接收时间开始计算“长期未回复”等待时间
     await markUserUnreplied(env, key, rec, getMessageReceiveTimeMs(msg));
+    if (res.result?.message_id) {
+        await saveMessageLink(env, {
+            userId,
+            privateMessageId: msg.message_id,
+            topicMessageId: res.result.message_id
+        });
+    }
     return { ok: true, threadId: rec.thread_id };
 }
 
@@ -1486,12 +1541,23 @@ async function handleAdminReply(msg, env, ctx, workerUrl = null) {
 
 /** 管理员消息送达用户：优先 copy，失败则按类型降级重发 */
 async function deliverAdminMessageToUser(env, msg, userId) {
+    const replyToPrivateMessageId = await resolvePrivateReplyTarget(env, userId, msg);
     const copyRes = await tgCall(env, "copyMessage", {
         chat_id: userId,
         from_chat_id: env.SUPERGROUP_ID,
-        message_id: msg.message_id
+        message_id: msg.message_id,
+        ...(replyToPrivateMessageId ? { reply_to_message_id: replyToPrivateMessageId } : {})
     });
-    if (copyRes.ok) return { ok: true, via: "copyMessage" };
+    if (copyRes.ok) {
+        if (copyRes.result?.message_id) {
+            await saveMessageLink(env, {
+                userId,
+                privateMessageId: copyRes.result.message_id,
+                topicMessageId: msg.message_id
+            });
+        }
+        return { ok: true, via: "copyMessage" };
+    }
 
     const desc = normalizeTgDescription(copyRes.description);
     Logger.warn('admin_copy_fallback', {
@@ -1502,7 +1568,18 @@ async function deliverAdminMessageToUser(env, msg, userId) {
 
     // 文本
     if (msg.text) {
-        const res = await tgCall(env, "sendMessage", { chat_id: userId, text: msg.text });
+        const res = await tgCall(env, "sendMessage", {
+            chat_id: userId,
+            text: msg.text,
+            ...(replyToPrivateMessageId ? { reply_to_message_id: replyToPrivateMessageId } : {})
+        });
+        if (res.ok && res.result?.message_id) {
+            await saveMessageLink(env, {
+                userId,
+                privateMessageId: res.result.message_id,
+                topicMessageId: msg.message_id
+            });
+        }
         return { ok: res.ok, via: "sendMessage", description: res.description || copyRes.description };
     }
 
@@ -1511,8 +1588,16 @@ async function deliverAdminMessageToUser(env, msg, userId) {
         const res = await tgCall(env, "sendPhoto", {
             chat_id: userId,
             photo: msg.photo[msg.photo.length - 1].file_id,
-            caption: msg.caption || ""
+            caption: msg.caption || "",
+            ...(replyToPrivateMessageId ? { reply_to_message_id: replyToPrivateMessageId } : {})
         });
+        if (res.ok && res.result?.message_id) {
+            await saveMessageLink(env, {
+                userId,
+                privateMessageId: res.result.message_id,
+                topicMessageId: msg.message_id
+            });
+        }
         return { ok: res.ok, via: "sendPhoto", description: res.description || copyRes.description };
     }
 
@@ -1529,7 +1614,15 @@ async function deliverAdminMessageToUser(env, msg, userId) {
         if (!msg[field]) continue;
         const body = { chat_id: userId, [bodyKey]: msg[field].file_id };
         if (msg.caption && method !== "sendSticker") body.caption = msg.caption;
+        if (replyToPrivateMessageId) body.reply_to_message_id = replyToPrivateMessageId;
         const res = await tgCall(env, method, body);
+        if (res.ok && res.result?.message_id) {
+            await saveMessageLink(env, {
+                userId,
+                privateMessageId: res.result.message_id,
+                topicMessageId: msg.message_id
+            });
+        }
         return { ok: res.ok, via: method, description: res.description || copyRes.description };
     }
 
