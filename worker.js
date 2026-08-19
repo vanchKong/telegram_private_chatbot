@@ -33,7 +33,7 @@ const CONFIG = {
     STALE_CLEANUP_MAX_ROUNDS: 40,
     STALE_CLEANUP_CONTINUE_HEADER: "x-stale-cleanup-continue",
     MESSAGE_LINK_TTL_SECONDS: 90 * 24 * 60 * 60,
-    BOT_COMMANDS_VERSION: "v4"
+    BOT_COMMANDS_VERSION: "v5"
 };
 
 // Telegram 命令菜单：群管理员输入 / 时弹出（需 setMyCommands 注册）
@@ -42,6 +42,7 @@ const ADMIN_BOT_COMMANDS = [
     { command: "close", description: "强制关闭当前对话" },
     { command: "open", description: "重新开启当前对话" },
     { command: "deletetopic", description: "删除当前话题（不封禁）" },
+    { command: "rename", description: "备注/重命名话题标题" },
     { command: "ban", description: "封禁用户并删除话题" },
     { command: "unban", description: "解封用户（可带 UID 或引用）" },
     { command: "trust", description: "永久信任，免人机验证" },
@@ -1585,14 +1586,14 @@ async function handleAdminReply(msg, env, ctx, workerUrl = null) {
   }
 
   // 【修复】允许在任何话题执行 /cleanup 命令
-  if (text === "/cleanup") {
+  if (parseAdminCommand(text)?.command === "cleanup") {
       // /cleanup 可能处理较久，使用 waitUntil 防止 webhook 请求超时导致“卡住”
       ctx.waitUntil(handleCleanupCommand(threadId, env));
       return;
   }
 
   // 清理长期无人回复话题：发一次命令，自动分批清完（限流会等待后续跑）
-  if (text === "/cleanstale") {
+  if (parseAdminCommand(text)?.command === "cleanstale") {
       ctx.waitUntil((async () => {
           await tgCall(env, "sendMessage", withMessageThreadId({
               chat_id: env.SUPERGROUP_ID,
@@ -1671,45 +1672,70 @@ async function handleAdminReply(msg, env, ctx, workerUrl = null) {
       return;
   }
 
-  if (text === "/close") {
+  if (command === "close") {
       const key = `user:${userId}`;
       let rec = await safeGetJSON(env, key, null);
       if (rec) {
           rec.closed = true;
           await env.TOPIC_MAP.put(key, JSON.stringify(rec));
           await tgCall(env, "closeForumTopic", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId });
-          await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🚫 **对话已强制关闭**", parse_mode: "Markdown" });
+          await sendAdminFeedback(env, threadId, "🚫 **对话已强制关闭**");
       }
       return;
   }
 
-  if (text === "/open") {
+  if (command === "open") {
       const key = `user:${userId}`;
       let rec = await safeGetJSON(env, key, null);
       if (rec) {
           rec.closed = false;
           await env.TOPIC_MAP.put(key, JSON.stringify(rec));
           await tgCall(env, "reopenForumTopic", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId });
-          await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "✅ **对话已恢复**", parse_mode: "Markdown" });
+          await sendAdminFeedback(env, threadId, "✅ **对话已恢复**");
       }
       return;
   }
 
-  if (text === "/reset") {
-      await env.TOPIC_MAP.delete(`verified:${userId}`);
-      await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🔄 **验证重置**", parse_mode: "Markdown" });
+  if (command === "rename") {
+      if (!commandArgs) {
+          await sendAdminFeedback(env, threadId, "❌ 用法：`/rename 新标题`");
+          return;
+      }
+      const newTitle = commandArgs.slice(0, CONFIG.MAX_TITLE_LENGTH);
+      const res = await tgCall(env, "editForumTopic", {
+          chat_id: env.SUPERGROUP_ID,
+          message_thread_id: threadId,
+          name: newTitle
+      });
+      if (res.ok) {
+          const key = `user:${userId}`;
+          const rec = await safeGetJSON(env, key, null);
+          if (rec) {
+              rec.title = newTitle;
+              await env.TOPIC_MAP.put(key, JSON.stringify(rec));
+          }
+          await sendAdminFeedback(env, threadId, `✅ **话题已重命名为：** ${newTitle}`);
+      } else {
+          await sendAdminFeedback(env, threadId, `❌ 重命名失败: ${res.description || "unknown"}`);
+      }
       return;
   }
 
-  if (text === "/trust") {
+  if (command === "reset") {
+      await env.TOPIC_MAP.delete(`verified:${userId}`);
+      await sendAdminFeedback(env, threadId, "🔄 **验证重置**");
+      return;
+  }
+
+  if (command === "trust") {
       await env.TOPIC_MAP.put(`verified:${userId}`, "trusted");
       await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
       await markTopicHasDialogue(env, userId);
-      await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🌟 **已设置永久信任**", parse_mode: "Markdown" });
+      await sendAdminFeedback(env, threadId, "🌟 **已设置永久信任**");
       return;
   }
 
-  if (text === "/info") {
+  if (command === "info") {
       const userKey = `user:${userId}`;
       const userRec = await safeGetJSON(env, userKey, null);
       const verifyStatus = await env.TOPIC_MAP.get(`verified:${userId}`);
