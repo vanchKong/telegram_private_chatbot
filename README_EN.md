@@ -50,8 +50,9 @@ Version 4.0 removes all unstable external API dependencies, focusing on **extrem
 | :--- | :--- | :--- |
 | `/close` | **Force Close Chat**<br>The bot will notify the user that the chat has ended and reject new messages. | Ticket resolved; politely ending the consultation. |
 | `/open` | **Reopen Chat**<br>Resumes message forwarding for the user. | Accidental closure, or the user needs to contact again. |
-| `/ban` | **Ban User**<br>The bot will completely ignore all messages from this user (no notification). | Malicious spamming, ad bots. |
-| `/unban` | **Unban User**<br>Restores the user's normal communication permissions. | Giving a second chance. |
+| `/deletetopic` | **Delete Current Topic**<br>Immediately deletes the Telegram topic and KV record **without banning**; user can create a new topic on next message. | Manual cleanup while allowing the user to contact again. |
+| `/ban` | **Ban User**<br>Immediately deletes the user's topic; they can still send messages (no notification), but **messages won't be forwarded** to the group. | Malicious spamming, ad bots. |
+| `/unban` | **Unban User**<br>Restores forwarding. Use `/unban` in topic, `/unban 123456789`, or **reply to a user message** then `/unban` (when topic was deleted). | User can create a new topic on next private message. |
 | `/trust` | **Permanent Trust**<br>The user will be permanently exempt from CAPTCHA verification (never expires). | Acquaintances, VIP clients, long-term partners. |
 | `/reset` | **Reset Verification**<br>Forcibly clears the user's verification status; re-verification required next time. | Testing verification flow, or suspected account compromise. |
 | `/info` | **View Info**<br>Displays the current user's UID, Topic ID, and profile link. | Checking user details. |

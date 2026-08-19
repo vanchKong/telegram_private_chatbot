@@ -32,8 +32,28 @@ const CONFIG = {
     STALE_DELETE_MAX_RETRY: 2,
     STALE_CLEANUP_MAX_ROUNDS: 40,
     STALE_CLEANUP_CONTINUE_HEADER: "x-stale-cleanup-continue",
-    MESSAGE_LINK_TTL_SECONDS: 90 * 24 * 60 * 60
+    MESSAGE_LINK_TTL_SECONDS: 90 * 24 * 60 * 60,
+    BOT_COMMANDS_VERSION: "v4"
 };
+
+// Telegram 命令菜单：群管理员输入 / 时弹出（需 setMyCommands 注册）
+const ADMIN_BOT_COMMANDS = [
+    { command: "info", description: "查看当前用户信息" },
+    { command: "close", description: "强制关闭当前对话" },
+    { command: "open", description: "重新开启当前对话" },
+    { command: "deletetopic", description: "删除当前话题（不封禁）" },
+    { command: "ban", description: "封禁用户并删除话题" },
+    { command: "unban", description: "解封用户（可带 UID 或引用）" },
+    { command: "trust", description: "永久信任，免人机验证" },
+    { command: "reset", description: "重置该用户验证状态" },
+    { command: "cleanup", description: "清理已删除话题的用户数据" },
+    { command: "cleanstale", description: "清理长期未回复话题" },
+    { command: "setupcommands", description: "刷新本群命令菜单" }
+];
+
+const PRIVATE_BOT_COMMANDS = [
+    { command: "start", description: "开始对话" }
+];
 
 // 线程健康检查缓存，减少频繁探测请求
 const threadHealthCache = new Map();
@@ -288,6 +308,93 @@ async function resolvePrivateReplyTarget(env, userId, msg) {
     const mapped = await env.TOPIC_MAP.get(getTopicToUserMapKey(userId, replyId));
     const target = Number(mapped);
     return Number.isFinite(target) ? target : null;
+}
+
+function parseAdminCommand(text) {
+    if (!text || !text.startsWith("/")) return null;
+    const m = text.match(/^\/([a-zA-Z0-9_]+)(?:@\w+)?(?:\s+(.*))?$/s);
+    if (!m) return null;
+    return { command: m[1].toLowerCase(), args: (m[2] || "").trim() };
+}
+
+async function resolveThreadUserId(env, threadId) {
+    if (threadId === undefined || threadId === null) return null;
+    const mappedUser = await env.TOPIC_MAP.get(`thread:${threadId}`);
+    if (mappedUser) return Number(mappedUser);
+
+    const allKeys = await getAllKeys(env, "user:");
+    for (const { name } of allKeys) {
+        const rec = await safeGetJSON(env, name, null);
+        if (rec && Number(rec.thread_id) === Number(threadId)) {
+            const userId = Number(name.slice(5));
+            await env.TOPIC_MAP.put(`thread:${threadId}`, String(userId));
+            return userId;
+        }
+    }
+    return null;
+}
+
+function extractUserIdFromForwardedMessage(replyMsg) {
+    if (!replyMsg) return null;
+    const origin = replyMsg.forward_origin;
+    if (origin?.type === "user" && origin.sender_user?.id) {
+        return Number(origin.sender_user.id);
+    }
+    if (replyMsg.forward_from?.id) {
+        return Number(replyMsg.forward_from.id);
+    }
+    return null;
+}
+
+async function resolveCommandTargetUserId(msg, env, threadId, commandArgs) {
+    if (commandArgs) {
+        const uid = Number(commandArgs.split(/\s+/)[0]);
+        if (Number.isFinite(uid) && uid > 0) return uid;
+    }
+
+    const fromReply = extractUserIdFromForwardedMessage(msg.reply_to_message);
+    if (fromReply) return fromReply;
+
+    if (msg.reply_to_message && threadId) {
+        const threadUserId = await resolveThreadUserId(env, threadId);
+        if (threadUserId) return threadUserId;
+    }
+
+    if (threadId) {
+        return await resolveThreadUserId(env, threadId);
+    }
+
+    return null;
+}
+
+async function sendAdminFeedback(env, threadId, text) {
+    await tgCall(env, "sendMessage", withMessageThreadId({
+        chat_id: env.SUPERGROUP_ID,
+        text,
+        parse_mode: "Markdown"
+    }, threadId));
+}
+
+async function banUserAndDeleteTopic(env, userId, notifyThreadId) {
+    await env.TOPIC_MAP.put(`banned:${userId}`, "1");
+    const userKey = `user:${userId}`;
+    const userRec = await safeGetJSON(env, userKey, null);
+    const threadId = userRec?.thread_id ?? notifyThreadId;
+
+    if (notifyThreadId && Number(threadId) === Number(notifyThreadId)) {
+        await sendAdminFeedback(env, notifyThreadId, "🚫 **用户已封禁，话题即将删除...**");
+    }
+
+    if (threadId !== undefined && threadId !== null) {
+        await deleteUserTopicRecord(env, {
+            userId,
+            userKey,
+            threadId,
+            title: userRec?.title
+        });
+    } else if (userKey) {
+        await env.TOPIC_MAP.delete(userKey);
+    }
 }
 
 async function probeForumThread(env, expectedThreadId, { userId, reason, doubleCheckOnMissingThreadId = true } = {}) {
@@ -932,6 +1039,61 @@ function normalizeEnv(env) {
     };
 }
 
+async function registerBotCommands(env) {
+    const supergroupId = Number(env.SUPERGROUP_ID);
+    const results = await Promise.all([
+        tgCall(env, "setMyCommands", {
+            commands: PRIVATE_BOT_COMMANDS,
+            scope: { type: "all_private_chats" }
+        }),
+        tgCall(env, "setMyCommands", {
+            commands: ADMIN_BOT_COMMANDS,
+            scope: { type: "all_chat_administrators" }
+        }),
+        tgCall(env, "setMyCommands", {
+            commands: ADMIN_BOT_COMMANDS,
+            scope: { type: "chat_administrators", chat_id: supergroupId }
+        }),
+        // 论坛话题客户端常只认 group scope；非管理员虽能看到补全，执行仍由 isAdminUser 拦截
+        tgCall(env, "setMyCommands", {
+            commands: ADMIN_BOT_COMMANDS,
+            scope: { type: "all_group_chats" }
+        }),
+        tgCall(env, "setMyCommands", {
+            commands: ADMIN_BOT_COMMANDS,
+            scope: { type: "chat", chat_id: supergroupId }
+        })
+    ]);
+
+    const failed = results.filter(r => !r.ok);
+    if (failed.length) {
+        Logger.warn('bot_commands_register_partial_failed', {
+            errors: failed.map(r => r.description)
+        });
+        return { ok: false, description: failed[0].description };
+    }
+    return { ok: true };
+}
+
+async function ensureBotCommandsRegistered(env, { force = false } = {}) {
+    try {
+        const marker = `bot_commands:${CONFIG.BOT_COMMANDS_VERSION}`;
+        if (!force) {
+            const already = await env.TOPIC_MAP.get(marker);
+            if (already === "1") return { ok: true, skipped: true };
+        }
+        const res = await registerBotCommands(env);
+        if (res.ok) {
+            await env.TOPIC_MAP.put(marker, "1");
+            Logger.info('bot_commands_registered', { version: CONFIG.BOT_COMMANDS_VERSION, force });
+        }
+        return res;
+    } catch (e) {
+        Logger.error('bot_commands_register_failed', e);
+        return { ok: false, description: String(e?.message || e) };
+    }
+}
+
 export default {
   async fetch(request, env, ctx) {
     // 环境自检
@@ -949,6 +1111,19 @@ export default {
 
     // 注意：不要在处理 webhook 前并行跑清理。
     // 旧实现会在 waitUntil 里大量 forwardMessage，抢光子请求配额，导致验证/回信发不出去。
+
+    // 后台注册命令菜单（有 KV 标记，不会每次请求都打 Telegram API）
+    const url = new URL(request.url);
+    if (url.searchParams.get("register_commands") === "1") {
+        const res = await ensureBotCommandsRegistered(normalizedEnv, { force: true });
+        return new Response(JSON.stringify({
+            ok: res.ok,
+            skipped: !!res.skipped,
+            description: res.description || null,
+            version: CONFIG.BOT_COMMANDS_VERSION
+        }), { headers: { "Content-Type": "application/json" } });
+    }
+    ctx.waitUntil(ensureBotCommandsRegistered(normalizedEnv));
 
     if (request.method !== "POST") return new Response("OK");
 
@@ -1051,6 +1226,7 @@ export default {
   async scheduled(event, env, ctx) {
     if (!env.TOPIC_MAP || !env.BOT_TOKEN || !env.SUPERGROUP_ID) return;
     const normalizedEnv = normalizeEnv(env);
+    ctx.waitUntil(ensureBotCommandsRegistered(normalizedEnv));
     ctx.waitUntil(runStaleCleanupChain(normalizedEnv, ctx, { quiet: true }));
   },
 };
@@ -1396,6 +1572,18 @@ async function handleAdminReply(msg, env, ctx, workerUrl = null) {
       return;
   }
 
+  if (parseAdminCommand(text)?.command === "setupcommands") {
+      const res = await ensureBotCommandsRegistered(env, { force: true });
+      await tgCall(env, "sendMessage", withMessageThreadId({
+          chat_id: env.SUPERGROUP_ID,
+          text: res.ok
+              ? "✅ **命令菜单已刷新**\n\n请在本群话题里输入 `/`，应弹出管理员指令列表。\n若仍没有：确认机器人是群管理员，并完全退出再打开 Telegram。"
+              : `❌ 命令菜单注册失败: ${res.description || "unknown"}`,
+          parse_mode: "Markdown"
+      }, threadId));
+      return;
+  }
+
   // 【修复】允许在任何话题执行 /cleanup 命令
   if (text === "/cleanup") {
       // /cleanup 可能处理较久，使用 waitUntil 防止 webhook 请求超时导致“卡住”
@@ -1424,30 +1612,64 @@ async function handleAdminReply(msg, env, ctx, workerUrl = null) {
   }
 
   // 优先通过 thread 映射快速反查用户，缺失时再降级全量扫描
-  let userId = null;
-  const mappedUser = await env.TOPIC_MAP.get(`thread:${threadId}`);
-  if (mappedUser) {
-      userId = Number(mappedUser);
-  } else {
-      const allKeys = await getAllKeys(env, "user:");
-      for (const { name } of allKeys) {
-          const rec = await safeGetJSON(env, name, null);
-          if (rec && Number(rec.thread_id) === Number(threadId)) {
-              userId = Number(name.slice(5));
-              // 补建映射，避免下次再全量扫描
-              await env.TOPIC_MAP.put(`thread:${threadId}`, String(userId));
-              break;
-          }
+  const parsed = parseAdminCommand(text);
+  const command = parsed?.command;
+  const commandArgs = parsed?.args || "";
+
+  // /unban 可在任意话题或 General 使用：/unban、/unban <UID>、回复用户消息后 /unban
+  if (command === "unban") {
+      const targetUserId = await resolveCommandTargetUserId(msg, env, threadId, commandArgs);
+      if (!targetUserId) {
+          await sendAdminFeedback(env, threadId,
+              "❌ 无法识别要解封的用户。\n\n用法：\n• 在用户话题内发送 `/unban`\n• `/unban 123456789`（Telegram UID）\n• 回复该用户的一条消息后发送 `/unban`");
+          return;
       }
+      await env.TOPIC_MAP.delete(`banned:${targetUserId}`);
+      await sendAdminFeedback(env, threadId,
+          `✅ **已解封用户** \`${targetUserId}\`\n\n用户再次私聊时将重新创建话题，消息会正常转发到本群。`);
+      return;
   }
+
+  const userId = await resolveThreadUserId(env, threadId);
 
   // 如果找不到用户，说明可能是在普通话题，或者数据丢失，直接返回
   if (!userId) {
+      if (command === "ban" && commandArgs) {
+          const targetUserId = await resolveCommandTargetUserId(msg, env, threadId, commandArgs);
+          if (targetUserId) {
+              await banUserAndDeleteTopic(env, targetUserId, null);
+              await sendAdminFeedback(env, threadId,
+                  `🚫 **已封禁用户** \`${targetUserId}\`（话题已删除）\n\n用户仍可发消息，但不会再转发到本群。`);
+              return;
+          }
+      }
       Logger.warn('admin_reply_user_not_found', { threadId, senderId, textPreview: text.slice(0, 30) });
       return;
   }
 
   // --- 指令区域 ---
+
+  if (command === "deletetopic") {
+      const userKey = `user:${userId}`;
+      const userRec = await safeGetJSON(env, userKey, null);
+      await sendAdminFeedback(env, threadId, "🗑 **话题即将删除...**");
+      await deleteUserTopicRecord(env, {
+          userId,
+          userKey,
+          threadId,
+          title: userRec?.title
+      });
+      await sendAdminFeedback(env, null,
+          `🗑 **已删除话题**（UID: \`${userId}\`）\n\n用户未被封禁，再次私聊将创建新话题。`);
+      return;
+  }
+
+  if (command === "ban") {
+      await banUserAndDeleteTopic(env, userId, threadId);
+      await sendAdminFeedback(env, null,
+          `🚫 **已封禁用户** \`${userId}\`（话题已删除）\n\n用户仍可发消息，但不会再转发到本群。`);
+      return;
+  }
 
   if (text === "/close") {
       const key = `user:${userId}`;
@@ -1487,18 +1709,6 @@ async function handleAdminReply(msg, env, ctx, workerUrl = null) {
       return;
   }
 
-  if (text === "/ban") {
-      await env.TOPIC_MAP.put(`banned:${userId}`, "1");
-      await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🚫 **用户已封禁**", parse_mode: "Markdown" });
-      return;
-  }
-
-  if (text === "/unban") {
-      await env.TOPIC_MAP.delete(`banned:${userId}`);
-      await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "✅ **用户已解封**", parse_mode: "Markdown" });
-      return;
-  }
-
   if (text === "/info") {
       const userKey = `user:${userId}`;
       const userRec = await safeGetJSON(env, userKey, null);
@@ -1510,7 +1720,7 @@ async function handleAdminReply(msg, env, ctx, workerUrl = null) {
               ? `⏳ 等待回复中（自 ${new Date(Number(userRec.unreplied_since) + 8 * 3600 * 1000).toISOString().slice(0, 10)} 起，满5个工作日未回复将自动清理）`
               : "📭 尚未开始未回复计时");
 
-      const info = `👤 **用户信息**\nUID: \`${userId}\`\nTopic ID: \`${threadId}\`\n话题标题: ${userRec?.title || "未知"}\n验证状态: ${verifyStatus ? (verifyStatus === 'trusted' ? '🌟 永久信任' : '✅ 已验证') : '❌ 未验证'}\n封禁状态: ${banStatus ? '🚫 已封禁' : '✅ 正常'}\n对话状态: ${dialogueStatus}\nLink: [点击私聊](tg://user?id=${userId})`;
+      const info = `👤 **用户信息**\nUID: \`${userId}\`\nTopic ID: \`${threadId}\`\n话题标题: ${userRec?.title || "未知"}\n验证状态: ${verifyStatus ? (verifyStatus === 'trusted' ? '🌟 永久信任' : '✅ 已验证') : '❌ 未验证'}\n封禁状态: ${banStatus ? '🚫 已封禁（消息静默丢弃，话题已删）' : '✅ 正常'}\n对话状态: ${dialogueStatus}\nLink: [点击私聊](tg://user?id=${userId})`;
       await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: info, parse_mode: "Markdown" });
       return;
   }
